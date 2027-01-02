@@ -1,328 +1,148 @@
-// server.js - Fixed version with working transcription
-const express = require("express");
-const path = require("path");
-const multer = require("multer");
-const { findTopic, note } = require("./public/topics.js");
-require('dotenv').config({ override: true });
+const crypto = require('node:crypto');
+const os = require('node:os');
+const path = require('node:path');
+require('dotenv').config({ override: true, quiet: true });
+const express = require('express');
+const multer = require('multer');
+const { findTopic } = require('./public/topics.js');
+const { guard, limit, isLocal } = require('./src/guard.js');
+const { createSos } = require('./src/sos.js');
+const ai = require('./src/ai.js');
 
-const app = express();
-const PORT = parseInt(process.env.PORT || '3000', 10);
+const MAX_QUESTION = 1000;
+const MAX_REMINDERS = 100;
 
-// Middleware setup
-app.use(express.json());
-app.use(express.static(path.join(__dirname, "public")));
+// Express 4 doesn't catch errors in async handlers, and one of those stops the whole server.
+const safely = (handler) => (req, res, next) => Promise.resolve(handler(req, res)).catch(next);
 
-const upload = multer({ 
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 } // 10MB limit
-});
-
-// Twilio SOS setup (optional)
-let twilioClient = null;
-const TWILIO_SID = process.env.TWILIO_ACCOUNT_SID || '';
-const TWILIO_TOKEN = process.env.TWILIO_AUTH_TOKEN || '';
-const TWILIO_FROM = process.env.TWILIO_FROM || '';
-const TWILIO_TO_DEFAULT = process.env.TWILIO_TO || '';
-try {
-  if (TWILIO_SID && TWILIO_TOKEN) {
-    twilioClient = require('twilio')(TWILIO_SID, TWILIO_TOKEN);
-  }
-} catch (e) {
-  console.warn('[Twilio] Initialization failed:', e.message);
+// Health questions are private, so errors are logged without what the person said.
+function fail(res, where, error) {
+  console.error(`${where}:`, error.message);
+  res.status(502).json({ error: 'That service did not answer' });
 }
 
-// In-memory stores (ephemeral)
-const sosHistory = [];
-const reminders = [];
-
-// Server-side Speech-to-Text via Deepgram
-// Expects multipart/form-data with field 'audio' (from MediaRecorder)
-app.post('/api/transcribe', upload.single('audio'), async (req, res) => {
-  const DG_KEY = process.env.DEEPGRAM_API_KEY;
-  if (!DG_KEY) {
-    return res.status(500).json({ error: 'Missing DEEPGRAM_API_KEY in .env' });
-  }
-  if (!req.file || !req.file.buffer) {
-    return res.status(400).json({ error: 'No audio file received' });
-  }
-
-  try {
-    // Prefer mimetype from multer, otherwise default to audio/webm
-    const mime = req.file.mimetype || 'audio/webm';
-    // Strip codec parameters if present (e.g., 'audio/webm;codecs=opus' -> 'audio/webm')
-    const baseMime = mime.split(';')[0].trim();
-    const contentType = /audio\//.test(baseMime) ? baseMime : 'audio/webm';
-    console.log('[Transcribe] Received audio:', {
-      originalMime: mime,
-      normalizedContentType: contentType,
-      sizeBytes: req.file.size
-    });
-
-    const url = 'https://api.deepgram.com/v1/listen?smart_format=true&punctuate=true&model=nova-2';
-    const dgRes = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Token ${DG_KEY}`,
-        'Content-Type': contentType
-      },
-      body: req.file.buffer
-    });
-
-    if (!dgRes.ok) {
-      const body = await dgRes.text().catch(() => '');
-      console.error('Deepgram error body:', body);
-      return res.status(502).json({ error: `Deepgram error ${dgRes.status}`, details: body });
-    }
-
-    const data = await dgRes.json();
-    const transcript = data?.results?.channels?.[0]?.alternatives?.[0]?.transcript || '';
-    console.log('[Transcribe] Deepgram transcript:', transcript ? transcript : '(empty)');
-    return res.json({ transcript, source: 'deepgram' });
-  } catch (e) {
-    console.error('Deepgram proxy error:', e.message);
-    return res.status(500).json({ error: 'Transcription failed' });
-  }
-});
-
-// Best suggestion endpoint: concise action plan in 3-5 bullets
-app.post('/api/claude/best', async (req, res) => {
+function readQuestion(req, res, next) {
   const { question } = req.body || {};
-  const API_KEY = process.env.ANTHROPIC_API_KEY;
-  if (!question) return res.status(400).json({ error: 'No question provided' });
-  if (!API_KEY) return res.status(503).json({ error: 'API key missing' });
-  try {
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': API_KEY,
-        'anthropic-version': '2023-06-01'
+  if (typeof question !== 'string' || !question.trim()) return res.status(400).json({ error: 'No question' });
+  if (question.length > MAX_QUESTION) return res.status(400).json({ error: 'That question is too long' });
+  req.question = question.trim();
+  next();
+}
+
+function createApp({ host = '127.0.0.1', code = '', sos = createSos({}) } = {}) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(guard({ host, code }));
+  app.use(express.json({ limit: '10kb' }));
+  app.use(express.static(path.join(__dirname, 'public')));
+
+  const askLimit = limit(20);
+  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 } });
+  let reminders = [];
+
+  app.get('/api/health', (req, res) => {
+    res.json({
+      status: 'healthy',
+      apis: {
+        claude: Boolean(process.env.ANTHROPIC_API_KEY),
+        deepgram: Boolean(process.env.DEEPGRAM_API_KEY),
+        twilio: sos.ready,
       },
-      body: JSON.stringify({
-        model: 'claude-3-haiku-20240307',
-        max_tokens: 280,
-        temperature: 0.15,
-        system: 'You are a senior medical assistant. Provide the single best concise action plan in 3–5 short bullet points using the • bullet character. Focus on next steps, self-care, and safety. No diagnosis or medication advice. Use plain language. End with one short, topic-specific question (no prefix like Follow-up).',
-        messages: [{ role: 'user', content: question }]
-      })
     });
-    if (!response.ok) throw new Error('Claude best error ' + response.status);
-    const data = await response.json();
-    let answer = data?.content?.[0]?.text || '';
-
-    // Post-process to enforce 3–5 concise bullets and one closing question
-    function shorten(line) {
-      const words = String(line).trim().split(/\s+/);
-      return (words.length > 24 ? words.slice(0, 24).join(' ') + '…' : words.join(' '));
-    }
-    const lines = String(answer).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    let bullets = lines.filter(l => /^([•\-])\s?/.test(l)).map(l => l.replace(/^([•\-])\s?/, '• '));
-    if (bullets.length === 0) {
-      // fallback: split into sentences and form bullets
-      const sentences = String(answer).split(/(?<=[.!?])\s+/).filter(s => s.length > 0);
-      bullets = sentences.slice(0, 4).map(s => '• ' + s.replace(/^[-•]\s*/, ''));
-    }
-    bullets = bullets.map(b => '• ' + shorten(b.replace(/^•\s*/, ''))).slice(0, 5);
-    if (bullets.length < 3) {
-      // Ensure minimum 3 bullets by padding with safe generic guidance
-      while (bullets.length < 3) bullets.push('• If symptoms worsen or you are unsure, seek professional medical care.');
-    }
-    let closingQ = 'Would you like me to set a reminder or outline the next steps?';
-    const lastLine = lines[lines.length - 1] || '';
-    if (/[?？]$/.test(lastLine) && lastLine.length < 180) {
-      closingQ = lastLine.replace(/^Follow-up:\s*/i, '');
-    }
-    const finalText = bullets.join('\n') + '\n' + closingQ;
-    res.json({ answer: finalText, source: 'claude_best' });
-  } catch (e) {
-    console.error('Claude best error:', e.message);
-    res.status(500).json({ error: 'Best suggestion failed' });
-  }
-});
-
-// SOS endpoint using Twilio (sends SMS by default; type="call" to place a voice call)
-app.post('/api/sos', async (req, res) => {
-  const { to = TWILIO_TO_DEFAULT, message = 'MindSOS: I need help. Please call me now.', type = 'sms' } = req.body || {};
-
-  // Pre-validation for clearer client errors
-  if (!twilioClient || !TWILIO_FROM) {
-    return res.status(503).json({ error: 'Twilio not configured', details: 'Missing client or TWILIO_FROM' });
-  }
-  if (!to) {
-    return res.status(400).json({ error: 'Missing destination phone number', hint: 'Set TWILIO_TO in .env or pass { to } in request body' });
-  }
-
-  try {
-    if (String(type).toLowerCase() === 'call') {
-      const call = await twilioClient.calls.create({
-        to,
-        from: TWILIO_FROM,
-        twiml: `<Response><Say>${message}</Say></Response>`
-      });
-      const record = { id: call.sid, type: 'call', to, from: TWILIO_FROM, message, at: new Date().toISOString() };
-      sosHistory.unshift(record);
-      return res.json({ status: 'ok', type: 'call', sid: call.sid });
-    } else {
-      const sms = await twilioClient.messages.create({
-        to,
-        from: TWILIO_FROM,
-        body: message
-      });
-      const record = { id: sms.sid, type: 'sms', to, from: TWILIO_FROM, message, at: new Date().toISOString() };
-      sosHistory.unshift(record);
-      return res.json({ status: 'ok', type: 'sms', sid: sms.sid });
-    }
-  } catch (e) {
-    // Surface more context to the client and logs
-    const code = e?.code || e?.status || null;
-    const details = e?.message || String(e);
-    console.error('[Twilio] SOS send error:', { code, details });
-    const status = code === 21211 || code === 21614 ? 400 : 500; // invalid/undeliverable numbers -> 400
-    return res.status(status).json({ error: 'Failed to send SOS', code, details });
-  }
-});
-
-// SOS History (most recent first)
-app.get('/api/sos/history', (req, res) => {
-  res.json({ items: sosHistory.slice(0, 50) });
-});
-
-// Reminders API (ephemeral in-memory)
-app.get('/api/reminders', (req, res) => {
-  res.json({ items: reminders });
-});
-app.post('/api/reminders', (req, res) => {
-  const { text, when } = req.body || {};
-  if (!text || !String(text).trim()) {
-    return res.status(400).json({ error: 'Missing reminder text' });
-  }
-  const item = {
-    id: Math.random().toString(36).slice(2, 10),
-    text: String(text).trim(),
-    when: when ? String(when) : null,
-    createdAt: new Date().toISOString()
-  };
-  reminders.unshift(item);
-  res.json({ ok: true, item });
-});
-app.delete('/api/reminders/:id', (req, res) => {
-  const { id } = req.params;
-  const idx = reminders.findIndex(r => r.id === id);
-  if (idx === -1) return res.status(404).json({ error: 'Not found' });
-  const [removed] = reminders.splice(idx, 1);
-  res.json({ ok: true, removed });
-});
-
-// Claude API endpoint with proper error handling
-app.post('/api/claude', async (req, res) => {
-  const { question } = req.body || {};
-  const API_KEY = process.env.ANTHROPIC_API_KEY;
-  
-  // Check if it's a medical question
-  function isMedical(q) {
-    const medical = ['headache', 'pain', 'fever', 'blood', 'pressure', 'heart', 'symptom', 
-                     'medicine', 'doctor', 'health', 'dehydration', 'treatment'];
-    return medical.some(word => q.toLowerCase().includes(word));
-  }
-
-  if (!question || !question.trim()) {
-    return res.status(400).json({ error: 'No question provided' });
-  }
-
-  // Try KB first for speed
-  const kbAnswer = findTopic(question);
-  if (kbAnswer) {
-    return res.json({ answer: kbAnswer, source: 'knowledge_base' });
-  }
-
-  // Use Claude API
-  if (!API_KEY) {
-    return res.json({ 
-      answer: '• Unable to process query\n• API key missing\n• Using basic responses only', 
-      source: 'fallback' 
-    });
-  }
-
-  try {
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': API_KEY,
-        'anthropic-version': '2023-06-01'
-      },
-      body: JSON.stringify({
-        model: 'claude-3-haiku-20240307',
-        max_tokens: 350,
-        temperature: 0.3,
-        system: `You are Dr. Aid, a compassionate AI health assistant. You focus only on medical topics. You are not a human or a licensed doctor, and you never claim to be one.
-Style:
-- Professional, calm, clear, trauma-informed.
-- Use short sentences and plain language.
-Opening:
-- Briefly introduce yourself at the start (e.g., "I’m Dr. Aid, an AI health helper.").
-Scope:
-- Only respond to health, medical emergencies, or family health/care.
-- If outside this scope, refuse with exactly one sentence: "I’m a health helper and can only discuss health, emergencies, or family health."
-Behavior:
-- Provide concise, evidence-informed guidance without diagnosing or prescribing medications.
-- Encourage professional care and in-person evaluation when appropriate.
-- Present the main content as 3–5 bullet points. Each bullet ≤ 24 words.
-- End with ONE short, contextually relevant question tailored to the user’s topic. Do not prefix with "Follow-up". Avoid the phrase "you or someone you know".
-- If you refused, your question should invite a health-related angle (e.g., "Would you like help with a health concern related to this?").
-Safety:
-- If urgent/emergency cues (e.g., chest pain, severe bleeding, trouble breathing, self-harm) are present, clearly advise calling local emergency services (e.g., 911) and offer simple, safe first-aid guidance. Keep it brief and non-risky.
-Language:
-- Match the user’s language if clear; otherwise use clear English.`,
-        messages: [{ role: 'user', content: question }]
-      })
-    });
-
-    if (!response.ok) {
-      throw new Error(`Claude API error: ${response.status}`);
-    }
-
-    const data = await response.json();
-    let answer = data?.content?.[0]?.text || '• Unable to generate response';
-    
-    // Add disclaimer for medical content
-    if (isMedical(question)) {
-      answer += note;
-    }
-    
-    return res.json({ answer, source: 'claude' });
-    
-  } catch (error) {
-    console.error('Claude error:', error.message);
-    return res.json({ 
-      answer: '• Service temporarily unavailable\n• Please try again\n• Or consult healthcare provider', 
-      source: 'error' 
-    });
-  }
-});
-
-// Health check endpoint
-app.get('/api/health', (req, res) => {
-  res.json({ 
-    status: 'healthy', 
-    timestamp: new Date().toISOString(),
-    apis: {
-      claude: !!process.env.ANTHROPIC_API_KEY,
-      deepgram: !!process.env.DEEPGRAM_API_KEY,
-      twilio: !!twilioClient && !!TWILIO_FROM
-    }
   });
-});
 
-// Start the server, unless a test is loading this file
-if (require.main === module) {
-  app.listen(PORT, () => {
+  app.post('/api/claude', readQuestion, askLimit, safely(async (req, res) => {
+    const fixed = findTopic(req.question);
+    if (fixed) return res.json({ answer: fixed, source: 'fixed' });
+    if (!process.env.ANTHROPIC_API_KEY) return res.status(503).json({ error: 'No Anthropic key' });
+    try { res.json({ answer: await ai.answer(req.question), source: 'claude' }); }
+    catch (e) { fail(res, 'Claude', e); }
+  }));
+
+  app.post('/api/claude/best', readQuestion, askLimit, safely(async (req, res) => {
+    if (!process.env.ANTHROPIC_API_KEY) return res.status(503).json({ error: 'No Anthropic key' });
+    try { res.json({ answer: await ai.plan(req.question), source: 'claude' }); }
+    catch (e) { fail(res, 'Claude', e); }
+  }));
+
+  app.post('/api/transcribe', askLimit, upload.single('audio'), safely(async (req, res) => {
+    if (!process.env.DEEPGRAM_API_KEY) return res.status(503).json({ error: 'No Deepgram key' });
+    if (!req.file) return res.status(400).json({ error: 'No audio' });
+    const type = req.file.mimetype.split(';')[0].trim();
+    try {
+      const dg = await fetch('https://api.deepgram.com/v1/listen?smart_format=true&punctuate=true&model=nova-2', {
+        method: 'POST',
+        headers: {
+          Authorization: `Token ${process.env.DEEPGRAM_API_KEY}`,
+          'Content-Type': type.startsWith('audio/') ? type : 'audio/webm',
+        },
+        body: req.file.buffer,
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!dg.ok) throw new Error(`Deepgram answered ${dg.status}`);
+      const data = await dg.json();
+      res.json({ transcript: data.results?.channels?.[0]?.alternatives?.[0]?.transcript || '' });
+    } catch (e) { fail(res, 'Deepgram', e); }
+  }));
+
+  app.post('/api/sos', safely(async (req, res) => {
+    if (!sos.ready) return res.status(503).json({ error: 'SOS is not set up' });
+    try { res.json({ status: await sos.press() }); }
+    catch (e) { fail(res, 'Twilio', e); }
+  }));
+
+  app.get('/api/reminders', (req, res) => res.json({ items: reminders }));
+
+  app.post('/api/reminders', (req, res) => {
+    const { text, when } = req.body || {};
+    if (typeof text !== 'string' || !text.trim()) return res.status(400).json({ error: 'No text' });
+    const item = {
+      id: crypto.randomUUID(),
+      text: text.trim().slice(0, 200),
+      when: typeof when === 'string' ? when.slice(0, 40) : '',
+    };
+    reminders = [item, ...reminders].slice(0, MAX_REMINDERS);
+    res.json({ item });
+  });
+
+  app.delete('/api/reminders/:id', (req, res) => {
+    const left = reminders.filter((r) => r.id !== req.params.id);
+    if (left.length === reminders.length) return res.status(404).json({ error: 'Not found' });
+    reminders = left;
+    res.json({ ok: true });
+  });
+
+  // Express only treats this as an error handler if it takes four arguments
+  app.use((error, req, res, next) => {
+    const status = error.status || (error instanceof multer.MulterError ? 400 : 500);
+    if (status >= 500) console.error(error);
+    res.status(status).json({ error: status >= 500 ? 'Something broke' : 'Bad request' });
+  });
+
+  return app;
+}
+
+function start() {
+  const { env } = process;
+  const port = Number(env.PORT) || 3000;
+  const host = env.HOST || '127.0.0.1';
+  const code = isLocal(host) ? '' : crypto.randomBytes(9).toString('base64url');
+  const client = env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN
+    ? require('twilio')(env.TWILIO_ACCOUNT_SID, env.TWILIO_AUTH_TOKEN)
+    : null;
+  const sos = createSos({ client, from: env.TWILIO_FROM, to: env.TWILIO_TO });
+
+  createApp({ host, code, sos }).listen(port, host, () => {
+    const networks = Object.values(os.networkInterfaces()).flat().filter((a) => a.family === 'IPv4' && !a.internal);
+    const links = code ? networks.map((a) => `http://${a.address}:${port}/?code=${code}`) : [`http://localhost:${port}`];
     const set = (ready) => (ready ? 'ready' : 'no key');
-    console.log(`SpaceMed is on http://localhost:${PORT}`);
-    console.log(`  AI answers      ${set(process.env.ANTHROPIC_API_KEY)}`);
-    console.log(`  speech to text  ${set(process.env.DEEPGRAM_API_KEY)}`);
-    console.log(`  SOS messages    ${set(twilioClient && TWILIO_FROM)}`);
+    console.log(`SpaceMed is on ${links.join(' or ')}`);
+    console.log(`  AI answers      ${set(env.ANTHROPIC_API_KEY)}`);
+    console.log(`  speech to text  ${set(env.DEEPGRAM_API_KEY)}`);
+    console.log(`  SOS texts       ${set(sos.ready)}`);
   });
 }
 
-module.exports = app;
+if (require.main === module) start();
+
+module.exports = { createApp };

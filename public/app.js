@@ -330,7 +330,7 @@ async function sendHelp() {
     note('SOS', 'Message sent');
   } catch {
     showQuestion('SOS did not go through.');
-    showAnswer('Nobody was contacted.\nCall 911 or your local emergency number now.');
+    showAnswer('The text may not have gone out.\nCall 911 or your local emergency number now.');
     note('SOS', 'Failed to send');
   }
 }

@@ -39,15 +39,33 @@ TWILIO_FROM=
 TWILIO_TO=
 ```
 
-`npm test` starts the server without any keys and checks the fixed answers, the reminders, and that a question reaches the AI with the right rules.
+`TWILIO_TO` is the phone that gets the SOS text. To use another Claude model, add `ANTHROPIC_MODEL`.
 
-The model name in `server.js` is from 2025. If Anthropic has retired it by now, change it in both places.
+To open it from glasses or a phone on the same Wi-Fi, run `HOST=0.0.0.0 npm start` and use the link it prints. Browsers only share the microphone with `localhost` or `https` pages, so talking from another device also needs https in front of it.
+
+`npm test` needs no keys. It covers the answers, the reminders and the attacks below.
+
+## Keeping strangers out
+
+The version we built at the hackathon trusted everyone. A review in January 2027 found three ways in:
+
+- Any website open in the same browser could press SOS, because the server never checked where a request came from.
+- Anyone on the Wi-Fi could choose the phone number and the words, so your Twilio account would call whoever they liked.
+- One badly formed question stopped the whole server.
+
+What it does now:
+
+- It listens on your own computer only, and refuses requests from other sites.
+- On the network it asks for a code, new each time it starts.
+- The SOS number comes from `.env` and the words from `src/sos.js`. Pressing twice sends one text.
+- Questions are limited to 20 a minute, and what people ask is never written to the log.
+
+The code travels over plain http, so someone watching the same Wi-Fi could still read it. Put https in front if that matters to you.
 
 ## Please don't use it for real health questions
 
 - The AI calls itself Dr. Aid and only talks about health. It's still an AI, not a doctor.
 - The answers haven't been checked by anyone with medical training.
-- The server has no login. Anyone who can reach it can press SOS, so keep it on your own machine.
 
 `public/healthcare-demo.html` is a separate demo page for appointments. It isn't connected to the server.
 

@@ -23,7 +23,7 @@ try:
 except Exception:
     sr = None  # type: ignore
 
-DEFAULT_MSG = "MindSOS: I need help. Please call me now."
+DEFAULT_MSG = "SpaceMed SOS: I need help. Please call me now."
 TRIGGERS = {"get help", "sos", "help", "emergency", "hilfe", "notfall"}
 COOLDOWN_SEC = 30
 last_sent = 0.0
